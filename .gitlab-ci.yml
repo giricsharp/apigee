@@ -1,0 +1,242 @@
+# GitLab CI/CD Pipeline for Apigee Shared Flow Deployment to GCP
+# This pipeline supports deployment to multiple environments (dev, test, prod)
+
+variables:
+  # GCP Project Configuration
+  GCP_PROJECT_ID: "your-gcp-project-id"
+  APIGEE_ORG: "your-apigee-org"
+  
+  # Shared Flow Configuration
+  SHARED_FLOW_NAME: "shared-flow-dp2"
+  SHARED_FLOW_DIR: "sharedflowbundle"
+  
+  # Node.js version for API testing
+  NODE_VERSION: "18"
+  
+  # Docker image with gcloud CLI and apigeecli
+  DEPLOY_IMAGE: "google/cloud-sdk:alpine"
+
+stages:
+  - validate
+  - build
+  - deploy-dev
+  - test
+  - deploy-test
+  - deploy-prod
+
+# Global before_script for all jobs
+before_script:
+  - echo "Pipeline started for Shared Flow ${SHARED_FLOW_NAME}"
+  - echo "Target GCP Project ${GCP_PROJECT_ID}"
+
+# Validate Shared Flow bundle structure and syntax
+validate:
+  stage: validate
+  image: node:${NODE_VERSION}-alpine
+  script:
+    - echo "Validating Shared Flow bundle structure..."
+    - |
+      if [ ! -d "${SHARED_FLOW_DIR}" ]; then
+        echo "Error: Shared Flow directory ${SHARED_FLOW_DIR} not found"
+        exit 1
+      fi
+    - |
+      if [ ! -f "${SHARED_FLOW_DIR}/sharedflowbundle.xml" ]; then
+        echo "Error: sharedflowbundle.xml not found in ${SHARED_FLOW_DIR}"
+        exit 1
+      fi
+    - echo "Installing apigeelint for validation..."
+    - npm install -g apigeelint
+    - echo "Running apigeelint validation..."
+    - apigeelint -s ${SHARED_FLOW_DIR} -f table.js
+  artifacts:
+    reports:
+      junit: apigeelint-results.xml
+    expire_in: 1 hour
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# Build and package the Shared Flow
+build:
+  stage: build
+  image: node:${NODE_VERSION}-alpine
+  script:
+    - echo "Building Shared Flow bundle..."
+    - mkdir -p build
+    - cp -r ${SHARED_FLOW_DIR} build/
+    - echo "Creating deployment package..."
+    - cd build
+    - zip -r ${SHARED_FLOW_NAME}-${CI_COMMIT_SHORT_SHA}.zip ${SHARED_FLOW_DIR}
+    - echo "Build completed successfully"
+  artifacts:
+    paths:
+      - build/${SHARED_FLOW_NAME}-${CI_COMMIT_SHORT_SHA}.zip
+    expire_in: 1 day
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# Deploy to Development Environment
+deploy-dev:
+  stage: deploy-dev
+  image: ${DEPLOY_IMAGE}
+  variables:
+    ENVIRONMENT: "dev"
+    GCP_SERVICE_ACCOUNT_KEY: ${DEV_GCP_SERVICE_ACCOUNT_KEY}
+  before_script:
+    - echo "Preparing deployment to ${ENVIRONMENT} environment..."
+    - echo ${GCP_SERVICE_ACCOUNT_KEY} | base64 -d > /tmp/service-account.json
+    - gcloud auth activate-service-account --key-file=/tmp/service-account.json
+    - gcloud config set project ${GCP_PROJECT_ID}
+    - echo "Installing apigeecli..."
+    - curl -L https://github.com/apigee/apigeecli/releases/latest/download/apigeecli_linux_64.tar.gz -o apigeecli.tar.gz
+    - tar -xzf apigeecli.tar.gz
+    - chmod +x apigeecli
+    - mv apigeecli /usr/local/bin/
+  script:
+    - echo "Deploying Shared Flow to ${ENVIRONMENT} environment..."
+    - |
+      apigeecli sharedflows import \
+        --org ${APIGEE_ORG} \
+        --name ${SHARED_FLOW_NAME} \
+        --bundlepath build/${SHARED_FLOW_NAME}-${CI_COMMIT_SHORT_SHA}.zip \
+        --token $(gcloud auth print-access-token)
+    - echo "Deploying revision to ${ENVIRONMENT} environment..."
+    - |
+      REVISION=$(apigeecli sharedflows listrevisions \
+        --org ${APIGEE_ORG} \
+        --name ${SHARED_FLOW_NAME} \
+        --token $(gcloud auth print-access-token) | tail -1)
+    - |
+      apigeecli sharedflows deploy \
+        --org ${APIGEE_ORG} \
+        --env ${ENVIRONMENT} \
+        --name ${SHARED_FLOW_NAME} \
+        --rev ${REVISION} \
+        --token $(gcloud auth print-access-token)
+    - echo "Deployment to ${ENVIRONMENT} completed successfully"
+  after_script:
+    - rm -f /tmp/service-account.json
+  dependencies:
+    - build
+  only:
+    - main
+    - develop
+  when: manual
+
+# Test the deployed Shared Flow
+test:
+  stage: test
+  image: node:${NODE_VERSION}-alpine
+  variables:
+    ENVIRONMENT: "dev"
+  script:
+    - echo "Running tests for Shared Flow in ${ENVIRONMENT} environment..."
+    - npm install -g newman
+    - |
+      if [ -f "tests/postman-collection.json" ]; then
+        echo "Running Postman collection tests..."
+        newman run tests/postman-collection.json \
+          --environment tests/postman-environment-${ENVIRONMENT}.json \
+          --reporters cli,junit \
+          --reporter-junit-export test-results.xml
+      else
+        echo "No Postman collection found, skipping API tests"
+      fi
+    - echo "Tests completed"
+  artifacts:
+    reports:
+      junit: test-results.xml
+    expire_in: 1 hour
+  dependencies:
+    - deploy-dev
+  only:
+    - main
+    - develop
+  when: on_success
+
+# Deploy to Test Environment
+deploy-test:
+  stage: deploy-test
+  image: ${DEPLOY_IMAGE}
+  variables:
+    ENVIRONMENT: "test"
+    GCP_SERVICE_ACCOUNT_KEY: ${TEST_GCP_SERVICE_ACCOUNT_KEY}
+  before_script:
+    - echo "Preparing deployment to ${ENVIRONMENT} environment..."
+    - echo ${GCP_SERVICE_ACCOUNT_KEY} | base64 -d > /tmp/service-account.json
+    - gcloud auth activate-service-account --key-file=/tmp/service-account.json
+    - gcloud config set project ${GCP_PROJECT_ID}
+    - echo "Installing apigeecli..."
+    - curl -L https://github.com/apigee/apigeecli/releases/latest/download/apigeecli_linux_64.tar.gz -o apigeecli.tar.gz
+    - tar -xzf apigeecli.tar.gz
+    - chmod +x apigeecli
+    - mv apigeecli /usr/local/bin/
+  script:
+    - echo "Deploying Shared Flow to ${ENVIRONMENT} environment..."
+    - |
+      REVISION=$(apigeecli sharedflows listrevisions \
+        --org ${APIGEE_ORG} \
+        --name ${SHARED_FLOW_NAME} \
+        --token $(gcloud auth print-access-token) | tail -1)
+    - |
+      apigeecli sharedflows deploy \
+        --org ${APIGEE_ORG} \
+        --env ${ENVIRONMENT} \
+        --name ${SHARED_FLOW_NAME} \
+        --rev ${REVISION} \
+        --token $(gcloud auth print-access-token)
+    - echo "Deployment to ${ENVIRONMENT} completed successfully"
+  after_script:
+    - rm -f /tmp/service-account.json
+  dependencies:
+    - test
+  only:
+    - main
+  when: manual
+
+# Deploy to Production Environment
+deploy-prod:
+  stage: deploy-prod
+  image: ${DEPLOY_IMAGE}
+  variables:
+    ENVIRONMENT: "prod"
+    GCP_SERVICE_ACCOUNT_KEY: ${PROD_GCP_SERVICE_ACCOUNT_KEY}
+  before_script:
+    - echo "Preparing deployment to ${ENVIRONMENT} environment..."
+    - echo ${GCP_SERVICE_ACCOUNT_KEY} | base64 -d > /tmp/service-account.json
+    - gcloud auth activate-service-account --key-file=/tmp/service-account.json
+    - gcloud config set project ${GCP_PROJECT_ID}
+    - echo "Installing apigeecli..."
+    - curl -L https://github.com/apigee/apigeecli/releases/latest/download/apigeecli_linux_64.tar.gz -o apigeecli.tar.gz
+    - tar -xzf apigeecli.tar.gz
+    - chmod +x apigeecli
+    - mv apigeecli /usr/local/bin/
+  script:
+    - echo "Deploying Shared Flow to ${ENVIRONMENT} environment..."
+    - |
+      REVISION=$(apigeecli sharedflows listrevisions \
+        --org ${APIGEE_ORG} \
+        --name ${SHARED_FLOW_NAME} \
+        --token $(gcloud auth print-access-token) | tail -1)
+    - |
+      apigeecli sharedflows deploy \
+        --org ${APIGEE_ORG} \
+        --env ${ENVIRONMENT} \
+        --name ${SHARED_FLOW_NAME} \
+        --rev ${REVISION} \
+        --token $(gcloud auth print-access-token)
+    - echo "Deployment to ${ENVIRONMENT} completed successfully"
+  after_script:
+    - rm -f /tmp/service-account.json
+  dependencies:
+    - deploy-test
+  only:
+    - main
+  when: manual
+  environment:
+    name: production
+    url: https://console.cloud.google.com/apigee
